@@ -199,6 +199,7 @@ class AutoResumer:
         self.confirm_sec = confirm_sec
         self.poll_sec = poll_sec
         self.max_attempts = max_attempts
+        self.enabled = True
         self.resumes_sent = 0
         self.resumes_confirmed = 0
 
@@ -214,6 +215,8 @@ class AutoResumer:
 
     async def handle_done(self, target_frame: int, state_ref: dict, now_fn=time.perf_counter_ns) -> str:
         """Attempt closed-loop resume for one confirmed final action. Returns outcome code."""
+        if not self.enabled:
+            return "disabled"
         await asyncio.sleep(self.settle_sec)
 
         for attempt in range(1, self.max_attempts + 1):
