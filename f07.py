@@ -799,12 +799,21 @@ class ProxyServer:
         self._log_file = None
         self.rst_recoveries = 0
         self.resumer = None
+        self.snapshot_listeners: list = []
         self.unique_frames = 0
         self.recent_frame_times = deque(maxlen=90)
         self.last_event = "等待费用尺连接..."
         self.last_raw_frame = None
         self.last_raw_run = False
         self.last_estimated = False
+
+    def add_snapshot_listener(self, cb):
+        if cb not in self.snapshot_listeners:
+            self.snapshot_listeners.append(cb)
+
+    def remove_snapshot_listener(self, cb):
+        if cb in self.snapshot_listeners:
+            self.snapshot_listeners.remove(cb)
 
     def _log_event(self, event: str, **fields):
         f = self._log_file
@@ -899,6 +908,13 @@ class ProxyServer:
                                     self.live_state["state"] = self.bridge.latest_out_snap.get("battleState")
                                     self.live_state["sent_frame"] = self.bridge.latest_out_snap.get("totalElapsedFrames")
                                     self.live_state["rx_ns"] = rx
+                                    if self.snapshot_listeners:
+                                        snap_copy = dict(self.bridge.latest_out_snap)
+                                        for cb in list(self.snapshot_listeners):
+                                            try:
+                                                cb(snap_copy, rx)
+                                            except Exception:
+                                                pass
                                 # Broadcast to all connected clients non-blockingly
                                 if self.clients:
                                     push_frame = encode_ws_frame(0x1, out_text.encode("utf-8"))

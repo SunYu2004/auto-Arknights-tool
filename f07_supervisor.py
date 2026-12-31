@@ -459,7 +459,7 @@ class ToolSupervisor:
         except Exception as exc:
             return False, win_err or str(exc)
 
-    def launch_missing(self, health: HealthSnapshot = None) -> list[str]:
+    def launch_missing(self, health: HealthSnapshot = None, include_repl: bool = False) -> list[str]:
         h = health or inspect_health()
         actions = []
         if not h.afa_pids:
@@ -476,7 +476,7 @@ class ToolSupervisor:
                 actions.append(f"已启动费用尺 (PID {pid})")
             except Exception as exc:
                 actions.append(f"启动费用尺失败: {exc}")
-        if not h.repl_visible_pids:
+        if include_repl and not h.repl_visible_pids:
             try:
                 pid = self._spawn(self.config["repl_exe"])
                 self.launched_pids["repl"] = pid

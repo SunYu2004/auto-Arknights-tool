@@ -1,16 +1,32 @@
-# Auto Arknights Frame Proxy & Hub（F07） · v2.0.1
+# Auto Arknights Frame Proxy & Native Hub（F07） · v3.0
 
-面向《明日方舟》PC 官方客户端帧级操作复刻器的**桌面一体总控台 + 置顶悬浮帧窗 + 全关卡通用 99 费续帧代理 + 末动作自动恢复套件**。
+面向《明日方舟》PC 官方客户端的**全内存直连原生帧操执行器 + 桌面一体总控台 + 置顶悬浮帧窗 + 全关卡通用 99 费续帧引擎**。
 
-核心解决**任意关卡/阵容 99 费封顶跳帧与停帧**、**满费后再部署/开技/撤退防倒退**、**复刻器高频轮询死锁与多实例占口**，以及**末动作后需手动继续**的问题。支持标准 `OperationReplicator 0.3.0` 作业 JSON，已实机验证 6 干员 10 动作全程零人工接管通关。
+**v3.0 彻底摆脱原版 `OperationReplicator (repl-app.exe)`**：内置完整作业执行器（部署 / 技能 / 撤退 / 召唤物延迟绑定 / 末动作闭环恢复），帧流从 2606 接入后直接在 Python 内存里驱动执行，**永久消除 `repl-app.exe` 在 Windows 下的 `SO_RCVTIMEO = 2ms` 内核死锁（「分析已停滞」）与任务管理器杀不死的 `0.1 MB` 残壳**。100% 兼容原有 `.json` 作业格式，已实机连续两局通关 24 动作《6-2 天下劫三人演习》（48/48 动作零失误）。
 
 > **零侵入设计**：全部在 `FrameObserver` 内独立运行，**不修改**原费用尺、AFA、复刻器及主项目，不注入游戏进程、不读写游戏内存，也不打开 AFA 日志文件。
 
 ---
 
-## v2.0.1 稳定性加固 & v2.0 核心能力
+## v3.0 核心升级（彻底取代 `repl-app.exe`）
 
-### v2.0.1 新增修复（相对 v2.0）
+### v3.0 新增模块与能力（相对 v2.0.1）
+1. **原生内置执行器（[f07_exec.py](f07_exec.py)）——内存直连，告别内核死锁与残壳**
+   - 直接订阅 [f07.py](f07.py) 内存回调（`add_snapshot_listener`），彻底移除 2607 阻塞 TCP 链路和 `repl-app.exe`；
+   - **防双发超调步进 + AFA 冷却防撞车**：刹车确认 `1x_paused` 后留 `350 ms` 冷却、步进脉冲间隔 `250 ms`、`≥180 ms` 才判 `delta=0` 重试，外加 `140 ms` 失控紧急补刹车与可选 **`步进 +1 帧容差`**（实机成功扛住 AFA 偶发 `delta=+2` 抖动，不再因多走 1 帧白白作废整局）；
+   - **开局精准暂停 + 选人界面直连**：结合 `before_or_after_battle` 与 MAA `BattleOfficiallyBegin.png` 提前捕捉暂停图标，支持在选人界面先点「▶ 开始执行」再点“开始行动”，自动停在开局接管并全程托管；
+   - **执行日志自动落盘**：完整记录到 `F07/f07_exec.log`。
+2. **精确 3D 透视坐标投影（[f07_tile.py](f07_tile.py)）**
+   - 移植 `Arknights-Tile-Pos` 4×4 Unity 透视相机矩阵（正常视角用于技能/撤退、侧视角用于拖拽部署 + 自动读取注册表 `uiScaler`），实机 9 组 `main_06-02` 坐标校验误差 **`0–1 px`**。
+3. **无侵入部署栏视觉与头像库（[f07_vision.py](f07_vision.py)）**
+   - Win32 `PrintWindow` 截客户区（不与费用尺 WGC 冲突）+ OpenCV `TM_CCOEFF_NORMED` 扫描部署栏，直接复用 `F07/bindings.json` 已有 60×60 头像（`望 / 塔露拉 / 黍 / 棋子` 等开箱即用，匹配度 `0.93–1.00`）；遇到未绑定干员或延迟出现的召唤物自动弹出可视化缩略图点选框。
+4. **原生触控部署与 AFA 热键适配（[f07_input.py](f07_input.py)）**
+   - Win32 `InitializeTouchInjection` / `InjectTouchInput` 三次 Hermite 缓动拖拽 + 朝向越界纠偏（不移动鼠标指针、不触发 `cursorBlocked`）；
+   - 自动读取 UTF-16LE / UTF-8 `AFA Settings.ini` 全部热键（键盘 + `XButton1/XButton2` + 滚轮）。
+5. **一体化桌面总控台升级（[f07_hub.py](f07_hub.py)）**
+   - 自动扫描 `F07/*.json` 作业下拉选择、实时动作高亮队列、`▶ 开始执行 / ■ 中止执行`、`手动绑定头像`、「开局自动暂停」「末动作自动继续」「步进+1帧容差」开关，且默认仅拉起 **AFA + 费用尺**（不再启动 `repl-app.exe`）。
+
+### v2.0.1 稳定性加固（已全部继承）
 1. **重启费用尺防复刻器停滞（单调递增 `frameId` 偏移）**：[f07.py](f07.py) 自动检测原费用尺重启导致的 `frameId` 归零回退，动态叠加 `fid_offset`，复刻器无需重启即可无缝续接，不再误报 `not_in_battle (分析已停滞)`。
 2. **零句柄泄漏拉起 + 0 线程残壳过滤 + 优雅关闭（[f07_supervisor.py](f07_supervisor.py)）**：
    - 改用原生 Win32 `CreateProcessW(bInheritHandles=False)` 拉起工具并立即 `CloseHandle`，彻底消除总控台钉死子进程空壳的问题；
@@ -47,30 +63,29 @@
 | 工具 | 作用 | 默认接口 / 说明 |
 |---|---|---|
 | **《明日方舟》Windows 官方客户端** | 运行游戏本体 | 1920×1080 客户区，1 倍速（30 逻辑帧/秒），窗口保持完整可见 |
-| **[ArknightsCostBarRuler（费用尺）](https://github.com/ZeroAd-06/ArknightsCostBarRuler)** | 识别费用条并推送战斗状态与截图时间戳 | 监听 `ws://127.0.0.1:2606/`（可由总控台自动拉起并一键最小化隐藏） |
-| **[AFA（Arknights Frame Assistant）](https://github.com/CloudTracey/arknights-frame-assistant)** | 接收热键完成精准暂停、恢复与 30 ms 单帧步进 | 30 ms 逐帧配置（可由总控台自动拉起） |
-| **[Arknights Operation Replicator（复刻器）](https://github.com/mtdxmtdx/arknights-operation-replicator)** | 读取作业 JSON 并调度部署 / 开技 / 撤退 | 复制到独立目录 `F07/`，`F07/config.json` 指向 `ws://127.0.0.1:2607/`（可由总控台自动提权拉起） |
-| **Python 3.10+** | 运行 `f07_hub.py`、`f07.py` 等模块 | 运行期仅依赖标准库 + 内置 `tkinter` |
-| **MAA 资源目录** | 复刻器识别干员与地图模板 | 在 `F07/config.json` 的 `maa_resource_dir` 中配置 |
+| **[ArknightsCostBarRuler（费用尺）](https://github.com/ZeroAd-06/ArknightsCostBarRuler)** | 识别费用条并推送战斗状态与截图时间戳 | 监听 `ws://127.0.0.1:2606/`（由总控台自动拉起，可一键隐藏） |
+| **[AFA（Arknights Frame Assistant）](https://github.com/CloudTracey/arknights-frame-assistant)** | 接收热键完成精准暂停、恢复、30 ms 单帧步进、暂停开技与撤退 | 由总控台自动拉起；只读其 `Settings.ini` 热键配置 |
+| **Python 3.10+** | 运行 `f07_hub.py` 与原生执行器模块 | 依赖 `numpy`、`opencv-python`、`Pillow` 及标准库 `tkinter` |
+| **MAA 资源目录** | 提供 `Arknights-Tile-Pos` 关卡投影数据与 `BattleOpersFlag / BattleOfficiallyBegin` 模板 | 在 `F07/config.json` 的 `maa_resource_dir` 中配置 |
 
-### 数据流架构
+> 原版 `OperationReplicator (repl-app.exe)` 在 **v3.0 中已不再需要**（2607 代理端口仍保留向后兼容）。
+
+### v3.0 数据流架构
 
 ```text
 明日方舟 (1920×1080, 1x)
    │  WGC 截图
    ▼
 费用尺 ruler-app (ws://127.0.0.1:2606/，可隐藏)
-   │  单条持久连接 ~60 Hz 拉流
+   │  单条异步 IOCP 持久连接 ~60 Hz
    ▼
-F07 v2.0 帧操总控台 f07_hub.py（管理员，单入口）
-   ├─ 置顶迷你悬浮帧窗（替代满费定格的原费用尺 GUI）
-   ├─ 进程托管与健康灯（补齐工具 / 清僵尸 / 重启尺子 / 重启复刻器）
-   ├─ 全局持久 ContinuationClock（全关卡通用 AUTO 拦截跳变 / 满费后再部署保锚防倒退 / AFA 步进 +1）
-   ├─ 本地吸收 getSnapshot 轮询 + 16 KB 非阻塞背压
-   └─ AutoResumer 监测 F07/replicator.log 末动作确认 → 前台校验 → 闭环发 Space 恢复运行
-   ▼
-独立复刻器副本 F07/repl-app.exe（管理员）
-   │  热键 / 键鼠
+F07 v3.0 原生帧操总控台 f07_hub.py（管理员，单入口）
+   ├─ 置顶迷你悬浮帧窗（满 99 费后持续更新，替代原费用尺 GUI）
+   ├─ 全局持久 ContinuationClock（全关卡通用 AUTO 拦截跳变 / 满费后再部署保锚 / AFA 步进 +1）
+   └─ 内存直连 NativeExecutor（0 TCP 跳、0 SO_RCVTIMEO 死锁）
+        ├─ f07_tile.py   (Arknights-Tile-Pos 4×4 Unity 透视投影)
+        ├─ f07_vision.py (PrintWindow + OpenCV 部署栏头像跟踪 + 可视化绑定)
+        └─ f07_input.py  (Win32 InjectTouchInput 缓动拖拽 + AFA 热键调度 + 末动作闭环恢复)
    ▼
 AFA + 明日方舟
 ```
@@ -104,12 +119,13 @@ AFA + 明日方舟
 1. 将原版 `OperationReplicator` 中的 `repl-app.exe`、`bindings.json` 复制到 `F07/` 目录。
 2. 复制 `F07/config.example.json` 为 `F07/config.json`，按本机修改 `maa_resource_dir`，确保 `"ruler_ws_url": "ws://127.0.0.1:2607/"`。
 
-### 2. 日常一键启动（v2.0 推荐）
-1. 先启动 **明日方舟（1920×1080, 1x）**。
+### 2. 日常一键启动（v3.0 推荐，彻底无需原版复刻器）
+1. 先启动 **明日方舟（1920×1080, 1x）** 并进入关卡编队/选人界面。
 2. 双击 **`F07_Hub.cmd`**（点一次 UAC“是”）：
-   - 自动弹出 **F07 v2.0 帧操总控台**，内嵌启动代理并自动补齐未运行的 **AFA / 费用尺 / F07 复刻器**；
-   - 确认 5 盏灯全绿、默认 **`全关卡通用 (AUTO)`** 与 **`末动作自动继续`** 已开启；可点 **「隐藏尺子」+「迷你悬浮」** 直接看总控台的悬浮计时条。
-3. 在复刻器中加载作业（如 `F07/C_6-2_Talulah_S3_AUTO.json` 或 `F07/6-2_F07.json`），进入关卡编队并在战斗外重置费用尺计时后开跑。
+   - 自动弹出 **F07 v3.0 原生帧操总控台**，并自动补齐未运行的 **AFA** 与 **费用尺**；
+   - 确认 4 盏灯全绿，在「作业」下拉框选择 JSON（如 `D4_6-2_Wang_S3_v1.json`、`C_6-2_Talulah_S3_AUTO.json`、`6-2_F07.json`）；
+   - 点击 **`▶ 开始执行`** → 切回明日方舟点击“开始行动”，总控台将自动接管并全程执行至末动作自动恢复运行！
+   - 首次遇到未保存头像的干员或召唤物时会自动暂停并弹出卡片缩略图点选框，点一下即可永久保存到 `F07/bindings.json`。
 
 > 仍保留纯命令行入口 `F07_Auto.cmd`（控制台版）与 `F07.cmd`（纯代理无自动继续）。
 
@@ -137,6 +153,9 @@ python -B f07.py --report
   - 末动作确认后 **`482.7 ms`** 自动恢复运行至 `F6363` 结算，`minor_gaps=0`、`faults=[]`、0 断连、0 超时。
 - **v2.0.1（17:09 · 关闭 Clash TUN 后 `C_6-2_Talulah_S3_AUTO.json` 全程实机复测）**：
   - 全程 10/10 动作零卡死通关至 `F6120`，所有巡航段（含满费后 `F5340→5934→6023→6113`）帧率误差均在 **`±0.8 帧`（±0.026 s）** 以内，0 断线、0 看门狗误触发、0 新增内核残壳。
+- **v3.0（18:56 & 19:06 · 原生执行器连续两局 `D4_6-2_Wang_S3_v1.json` 24 动作演习）**：
+  - **零启动 `repl-app.exe`**，连续两局 **48/48 动作全部完成**（含 15 次望的召唤物「棋子」部署与两次天下劫手动停止，头像匹配度 `0.93–1.00`）；
+  - 第 2 局 `F4650` 遇 AFA 偶发 `delta=+2` 抖动，内置 `+1 帧容差` 平稳接管未中止；两局均在 `F5281/F5282`（原尺 `5299`）触发 `auto_jump` 续计至 `F6936`，末动作闭环恢复 `1x_running`，全程 `57,120` 帧 `0` 断连、`0` 故障、`0` 新增残壳。
 
 ---
 
@@ -146,4 +165,5 @@ python -B f07.py --report
 - **`v1.1`**：新增末动作自动恢复（`--auto-resume`）、全局持久时钟跨重连保锚与一键提权脚本。
 - **`v2.0`**：新增桌面总控台 + 置顶迷你悬浮帧窗（替代满费定格的原费用尺 GUI）、进程托管与僵死清理、全关卡通用 `AUTO` 跳变拦截与满费后再部署防倒退，并移除误伤步进的默认 Ping/RST。
 - **`v2.0.1`**：重启费用尺单调 `frameId` 偏移、Win32 零句柄泄漏拉起 + 0 线程残壳过滤 + 优雅关闭、预编码本地秒回 `getSnapshot` + 轮询门控智能看门狗 + 黑匣子事件落盘，以及 Clash TUN 内核死锁排障说明。
+- **`v3.0`**：内置原生内存直连执行器（`f07_tile / f07_vision / f07_input / f07_exec`）与总控台深度整合，彻底摆脱原版 `repl-app.exe` 内核死锁、残壳堆积与步进双发超调问题。
 - **前期研究资料**：[F01-communication.md](F01-communication.md)、[F01-live-TCP.md](F01-live-TCP.md)、[F04.md](F04.md)、[F07.md](F07.md)、[HANDOFF.md](HANDOFF.md)。
