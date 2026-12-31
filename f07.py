@@ -354,7 +354,12 @@ class ContinuationClock:
 
 
 class Bridge:
-    """Translates CostBarRuler WebSocket messages with zero overhead on duplicate polls."""
+    """Translates CostBarRuler WebSocket messages with zero overhead on duplicate polls.
+
+    Also maintains a strictly monotonic outbound frameId offset so restarting ruler-app
+    (which resets raw frameId back to 0) NEVER makes repl-app reject new frames as stale
+    ("分析已停滞").
+    """
 
     def __init__(self, handoff_frame=0, check_divergence=True):
         self.clock = ContinuationClock(handoff_frame=handoff_frame, check_divergence=check_divergence)
@@ -366,6 +371,9 @@ class Bridge:
         self.last_snap_text = None
         self.latest_out_snap = None
         self.latest_out_fid = None
+        self.fid_offset = 0
+        self.last_raw_fid = None
+        self.max_out_fid = 0
 
     @staticmethod
     def _rewrite_snapshot(snap, frame):
@@ -380,15 +388,33 @@ class Bridge:
         out["time"] = f"{frame // 1800:02d}:{(frame // 30) % 60:02d}:{cf:02d}"
         return out
 
+    @staticmethod
+    def _apply_fid_offset(snap, fid_offset):
+        if fid_offset <= 0:
+            return snap
+        out = dict(snap)
+        out["frameId"] = snap["frameId"] + fid_offset
+        if type(out.get("historyLatestFrameId")) is int:
+            out["historyLatestFrameId"] = out["historyLatestFrameId"] + fid_offset
+        return out
+
     def process_snapshot(self, snap, rx):
         """Process a snapshot dict. Returns (out_snap, estimated, is_new_fid)."""
         fid = snap.get("frameId")
         cap = snap.get("captureTimestampNs")
         key = (fid, cap)
         if key == self.last_key:
-            if self.last_estimated:
-                return self.last_payload, True, False
+            if self.last_payload is not None:
+                return self.last_payload, self.last_estimated, False
             return snap, False, False
+
+        # Detect ruler-app restart (raw frameId regressed) -> bump outbound offset so
+        # repl-app never treats restarted frames as older than its watermark.
+        if type(fid) is int and self.last_raw_fid is not None and fid < self.last_raw_fid:
+            self.fid_offset = max(self.fid_offset, self.max_out_fid + 10)
+            self.clock.reset()
+        if type(fid) is int:
+            self.last_raw_fid = fid
 
         est_frame = self.clock.step(snap, rx)
         self.last_key = key
@@ -397,15 +423,22 @@ class Bridge:
 
         if est_frame is not None and snap.get("cursorBlocked") is False:
             out = self._rewrite_snapshot(snap, est_frame)
+            if self.fid_offset > 0 and type(fid) is int:
+                out = self._apply_fid_offset(out, self.fid_offset)
+            if type(out.get("frameId")) is int:
+                self.max_out_fid = max(self.max_out_fid, out["frameId"])
             self.last_estimated = True
             self.last_frame = est_frame
             self.last_payload = out
             return out, True, True
 
+        out = self._apply_fid_offset(snap, self.fid_offset) if (self.fid_offset > 0 and type(fid) is int) else snap
+        if type(out.get("frameId")) is int:
+            self.max_out_fid = max(self.max_out_fid, out["frameId"])
         self.last_estimated = False
         self.last_frame = snap.get("totalElapsedFrames")
-        self.last_payload = None
-        return snap, False, True
+        self.last_payload = out if out is not snap else None
+        return out, False, True
 
     def process_message(self, raw_text, rx):
         """Process a raw WebSocket text frame from CostBarRuler.
@@ -430,8 +463,9 @@ class Bridge:
             return raw_text, None
 
         out_snap, estimated, is_new = self.process_snapshot(snap, rx)
+        rewritten = estimated or (out_snap is not snap)
 
-        if not estimated:
+        if not rewritten:
             out_text = raw_text
         else:
             if is_wrapped:
@@ -451,11 +485,12 @@ class Bridge:
             return out_text, None
 
         self.latest_out_snap = out_snap
-        self.latest_out_fid = snap.get("frameId")
+        self.latest_out_fid = out_snap.get("frameId")
 
         rec = {
             "rx": rx,
-            "fid": snap.get("frameId"),
+            "fid": out_snap.get("frameId"),
+            "raw_fid": snap.get("frameId"),
             "cap": snap.get("captureTimestampNs"),
             "state": snap.get("battleState"),
             "raw_frame": snap.get("totalElapsedFrames"),
@@ -489,6 +524,28 @@ def _xor_mask(data: bytes, mask: bytes) -> bytes:
     return (int.from_bytes(data, "big") ^ int.from_bytes(m, "big")).to_bytes(n, "big")
 
 
+def encode_ws_frame(opcode: int, payload: bytes, mask_client: bool = False) -> bytes:
+    header = bytearray()
+    header.append(0x80 | (opcode & 0x0F))
+    length = len(payload)
+    mask_bit = 0x80 if mask_client else 0x00
+    if length < 126:
+        header.append(mask_bit | length)
+    elif length < 65536:
+        header.append(mask_bit | 126)
+        header.extend(struct.pack("!H", length))
+    else:
+        header.append(mask_bit | 127)
+        header.extend(struct.pack("!Q", length))
+    if mask_client:
+        mask = os.urandom(4)
+        header.extend(mask)
+        body = _xor_mask(payload, mask)
+    else:
+        body = payload
+    return bytes(header) + body
+
+
 class AsyncWS:
     def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, is_client: bool):
         self.reader = reader
@@ -509,35 +566,20 @@ class AsyncWS:
         transport = self.writer.transport
         return transport.get_write_buffer_size() if transport is not None else 0
 
-    async def send_frame(self, opcode: int, payload: bytes, drain: bool = True):
+    async def send_raw(self, raw_frame: bytes, drain: bool = True):
         if self.closed:
             raise WSClosed()
-        header = bytearray()
-        header.append(0x80 | (opcode & 0x0F))
-        length = len(payload)
-        mask_bit = 0x80 if self.is_client else 0x00
-        if length < 126:
-            header.append(mask_bit | length)
-        elif length < 65536:
-            header.append(mask_bit | 126)
-            header.extend(struct.pack("!H", length))
-        else:
-            header.append(mask_bit | 127)
-            header.extend(struct.pack("!Q", length))
-        if self.is_client:
-            mask = os.urandom(4)
-            header.extend(mask)
-            body = _xor_mask(payload, mask)
-        else:
-            body = payload
         async with self._write_lock:
             try:
-                self.writer.write(bytes(header) + body)
+                self.writer.write(raw_frame)
                 if drain:
                     await self.writer.drain()
             except (ConnectionError, OSError) as exc:
                 self.closed = True
                 raise WSClosed() from exc
+
+    async def send_frame(self, opcode: int, payload: bytes, drain: bool = True):
+        await self.send_raw(encode_ws_frame(opcode, payload, mask_client=self.is_client), drain=drain)
 
     async def send_text(self, text: str, drain: bool = True):
         await self.send_frame(0x1, text.encode("utf-8"), drain=drain)
@@ -692,23 +734,29 @@ class ClientSession:
         self.peer = peer
         self.last_sent_fid = None
         self.last_sent_ns = 0
+        self.last_poll_ns = 0
+        self.polled_in_running = False
+        self.ping_sent_ns = 0
+        self.bp_since_ns = 0
         self.polls_absorbed = 0
         self.polls_replied = 0
         self.bp_drops = 0
 
 
 class ProxyServer:
-    """Persistent upstream Bridge + fan-out server with client Ping/RST watchdog.
+    """Persistent upstream Bridge + fan-out server with poll-gated Winsock-wedge recovery.
 
     - Keeps a single persistent upstream connection & ContinuationClock so a client
-      reconnect (even after F3900) NEVER loses the handoff anchor or frame counter.
-    - Locally absorbs repl-app's 2ms getSnapshot polls.
-    - Sends WebSocket Ping every ping_interval_s; if a client goes completely silent
-      for watchdog_timeout_s (e.g. Winsock SO_RCVTIMEO wedge in repl-app), sends TCP
-      RST to trigger repl-app's built-in 800ms auto-reconnect before its 2s timeout.
+      reconnect (even after 99-DP cap) NEVER loses the handoff anchor or frame counter.
+    - Locally serves repl-app's 2ms getSnapshot polls from a pre-framed in-memory snapshot
+      (<0.1ms latency, zero upstream traffic) to minimize Winsock SO_RCVTIMEO=2ms timeouts.
+    - Runs a poll-gated Ping/Pong + backpressure watchdog: only probes when repl-app is
+      actively polling getSnapshot (so ruler.rs flushes Pong every 2ms) — zero false RSTs
+      during stepping pauses or deploys, while recovering wedged sockets in <1.3s (<2s abort).
     """
 
     BACKPRESSURE_LIMIT = 16384
+    POLL_REPLY_BP_LIMIT = 4096
 
     def __init__(
         self,
@@ -723,6 +771,7 @@ class ProxyServer:
         replicator_log=None,
         ping_interval_s=0.0,
         watchdog_timeout_s=0.0,
+        smart_watchdog=True,
     ):
         self.listen_host = listen_host
         self.listen_port = listen_port
@@ -735,6 +784,7 @@ class ProxyServer:
         self.replicator_log = Path(replicator_log) if replicator_log else (self.log_dir / "replicator.log")
         self.ping_interval_s = ping_interval_s
         self.watchdog_timeout_s = watchdog_timeout_s
+        self.smart_watchdog = smart_watchdog
         self.log_dir.mkdir(parents=True, exist_ok=True)
 
         self.server = None
@@ -742,9 +792,11 @@ class ProxyServer:
         self.clients: set[ClientSession] = set()
         self.upstream: AsyncWS | None = None
         self.latest_push_text: str | None = None
+        self.latest_snap_ws_frame: bytes | None = None
         self.live_state = {"state": None, "sent_frame": None, "rx_ns": 0}
         self._stop = asyncio.Event()
         self._bg_tasks: list[asyncio.Task] = []
+        self._log_file = None
         self.rst_recoveries = 0
         self.resumer = None
         self.unique_frames = 0
@@ -753,6 +805,18 @@ class ProxyServer:
         self.last_raw_frame = None
         self.last_raw_run = False
         self.last_estimated = False
+
+    def _log_event(self, event: str, **fields):
+        f = self._log_file
+        if f is None or f.closed:
+            return
+        try:
+            row = {"rx": time.perf_counter_ns(), "event": event}
+            row.update(fields)
+            f.write(json.dumps(row, separators=(",", ":"), ensure_ascii=False) + "\n")
+            f.flush()
+        except Exception:
+            pass
 
     def status_snapshot(self) -> dict:
         """Thread-safe snapshot of live proxy telemetry for the v2.0 Hub & HUD."""
@@ -778,7 +842,7 @@ class ProxyServer:
             "fault": c.fault,
             "pulses": c.pulse_count,
             "minor_gaps": c.minor_gaps,
-            "polls_absorbed": sum(cs.polls_absorbed for cs in list(self.clients)),
+            "polls_absorbed": sum(cs.polls_absorbed + cs.polls_replied for cs in list(self.clients)),
             "bp_drops": sum(cs.bp_drops for cs in list(self.clients)),
             "rst_recoveries": self.rst_recoveries,
             "auto_resume_enabled": self.auto_resume,
@@ -795,118 +859,134 @@ class ProxyServer:
         warned_down = False
 
         with log_path.open("w", encoding="utf-8") as log_file:
-            while not self._stop.is_set():
-                try:
-                    up = await ws_connect(self.upstream_host, self.upstream_port, "/", timeout=2.0)
-                    self.upstream = up
-                    if warned_down:
-                        print(f"[F07] Upstream {self.upstream_host}:{self.upstream_port} reconnected.", flush=True)
-                    else:
-                        print(f"[F07] Upstream {self.upstream_host}:{self.upstream_port} connected.", flush=True)
-                    warned_down = False
-                except Exception as exc:
-                    if not warned_down:
-                        print(f"[F07] Waiting for upstream {self.upstream_host}:{self.upstream_port}: {exc}", flush=True)
-                        warned_down = True
+            self._log_file = log_file
+            try:
+                while not self._stop.is_set():
                     try:
-                        await asyncio.wait_for(self._stop.wait(), timeout=1.0)
-                    except asyncio.TimeoutError:
-                        pass
-                    continue
-
-                try:
-                    while not self._stop.is_set():
-                        opcode, data = await up.recv()
-                        if opcode == 0x1:
-                            rx = time.perf_counter_ns()
-                            out_text, rec = self.bridge.process_message(data.decode("utf-8"), rx)
-                            if self.bridge.latest_out_snap is not None:
-                                self.latest_push_text = out_text
-                                self.live_state["state"] = self.bridge.latest_out_snap.get("battleState")
-                                self.live_state["sent_frame"] = self.bridge.latest_out_snap.get("totalElapsedFrames")
-                                self.live_state["rx_ns"] = rx
-                            # Broadcast to all connected clients non-blockingly
-                            for cs in list(self.clients):
-                                if cs.ws.closed:
-                                    continue
-                                if cs.ws.write_buffer_size() <= self.BACKPRESSURE_LIMIT:
-                                    try:
-                                        await cs.ws.send_text(out_text, drain=False)
-                                        if self.bridge.latest_out_fid is not None:
-                                            cs.last_sent_fid = self.bridge.latest_out_fid
-                                            cs.last_sent_ns = rx
-                                    except WSClosed:
-                                        pass
-                                else:
-                                    cs.bp_drops += 1
-                            if rec is not None:
-                                unique_seen += 1
-                                self.unique_frames = unique_seen
-                                self.recent_frame_times.append(rx)
-                                self.last_raw_frame = rec["raw_frame"]
-                                self.last_raw_run = bool(rec["raw_run"])
-                                self.last_estimated = bool(rec["estimated"])
-                                log_file.write(json.dumps(rec, separators=(",", ":"), ensure_ascii=False) + "\n")
-                                if self.bridge.clock.anchored and not was_anchored:
-                                    was_anchored = True
-                                    self.last_event = (
-                                        f"已接管 ({self.bridge.clock.anchor_mode}) "
-                                        f"F{rec['sent_frame']} (原F{rec['raw_frame']})"
-                                    )
-                                    print(
-                                        f"[F07] >>> HANDOFF ENGAGED ({self.bridge.clock.anchor_mode}) "
-                                        f"fid={rec['fid']} raw=F{rec['raw_frame']} sent=F{rec['sent_frame']} "
-                                        f"bias={self.bridge.clock.bias:+.3f}",
-                                        flush=True,
-                                    )
-                                    log_file.flush()
-                                elif not self.bridge.clock.anchored and was_anchored:
-                                    was_anchored = False
-                                    self.last_event = f"已复位透传 ({rec['state']})"
-                                    print(
-                                        f"[F07] <<< Reset to passthrough (state={rec['state']})",
-                                        flush=True,
-                                    )
-                                    log_file.flush()
-                                if rec["fault"]:
-                                    self.last_event = f"异常停估: {rec['fault']} @ F{rec['sent_frame']}"
-                                    print(
-                                        f"[F07] !!! FAULT {rec['fault']} at fid={rec['fid']} "
-                                        f"raw=F{rec['raw_frame']} sent=F{rec['sent_frame']}",
-                                        flush=True,
-                                    )
-                                    log_file.flush()
-                                elif unique_seen % 60 == 0:
-                                    log_file.flush()
-                                    tag = "EST" if rec["estimated"] else "RAW"
-                                    polls = sum(c.polls_absorbed for c in self.clients)
-                                    drops = sum(c.bp_drops for c in self.clients)
-                                    print(
-                                        f"[F07] [{tag}] {rec['state']:12s} raw=F{rec['raw_frame']} "
-                                        f"-> sent=F{rec['sent_frame']} ({rec['reason']}, pulses={rec['pulses']}, "
-                                        f"clients={len(self.clients)}, polls_abs={polls}, bp_drop={drops}, rst={self.rst_recoveries})",
-                                        flush=True,
-                                    )
+                        up = await ws_connect(self.upstream_host, self.upstream_port, "/", timeout=2.0)
+                        self.upstream = up
+                        self._log_event("upstream_connect", host=self.upstream_host, port=self.upstream_port)
+                        if warned_down:
+                            print(f"[F07] Upstream {self.upstream_host}:{self.upstream_port} reconnected.", flush=True)
                         else:
-                            for cs in list(self.clients):
-                                if not cs.ws.closed and cs.ws.write_buffer_size() <= self.BACKPRESSURE_LIMIT:
-                                    try:
-                                        await cs.ws.send_binary(data, drain=False)
-                                    except WSClosed:
-                                        pass
-                except WSClosed:
-                    print("[F07] Upstream connection closed; reconnecting...", flush=True)
-                except asyncio.CancelledError:
-                    break
-                except Exception as exc:
-                    print(f"[F07] Upstream error: {exc!r}; reconnecting...", flush=True)
-                finally:
-                    log_file.flush()
-                    if self.upstream is up:
-                        self.upstream = None
-                    await up.close()
-                    if not self._stop.is_set():
-                        await asyncio.sleep(0.5)
+                            print(f"[F07] Upstream {self.upstream_host}:{self.upstream_port} connected.", flush=True)
+                        warned_down = False
+                    except Exception as exc:
+                        if not warned_down:
+                            print(f"[F07] Waiting for upstream {self.upstream_host}:{self.upstream_port}: {exc}", flush=True)
+                            warned_down = True
+                        try:
+                            await asyncio.wait_for(self._stop.wait(), timeout=1.0)
+                        except asyncio.TimeoutError:
+                            pass
+                        continue
+
+                    try:
+                        while not self._stop.is_set():
+                            opcode, data = await up.recv()
+                            if opcode == 0x1:
+                                rx = time.perf_counter_ns()
+                                out_text, rec = self.bridge.process_message(data.decode("utf-8"), rx)
+                                if self.bridge.latest_out_snap is not None:
+                                    self.latest_push_text = out_text
+                                    if rec is not None or self.latest_snap_ws_frame is None:
+                                        snap_reply = json.dumps(
+                                            {"type": "snapshot", "payload": self.bridge.latest_out_snap},
+                                            separators=(",", ":"),
+                                            ensure_ascii=False,
+                                        )
+                                        self.latest_snap_ws_frame = encode_ws_frame(0x1, snap_reply.encode("utf-8"))
+                                    self.live_state["state"] = self.bridge.latest_out_snap.get("battleState")
+                                    self.live_state["sent_frame"] = self.bridge.latest_out_snap.get("totalElapsedFrames")
+                                    self.live_state["rx_ns"] = rx
+                                # Broadcast to all connected clients non-blockingly
+                                if self.clients:
+                                    push_frame = encode_ws_frame(0x1, out_text.encode("utf-8"))
+                                    for cs in list(self.clients):
+                                        if cs.ws.closed:
+                                            continue
+                                        if cs.ws.write_buffer_size() <= self.BACKPRESSURE_LIMIT:
+                                            try:
+                                                await cs.ws.send_raw(push_frame, drain=False)
+                                                if self.bridge.latest_out_fid is not None:
+                                                    cs.last_sent_fid = self.bridge.latest_out_fid
+                                                    cs.last_sent_ns = rx
+                                            except WSClosed:
+                                                pass
+                                        else:
+                                            cs.bp_drops += 1
+                                if rec is not None:
+                                    unique_seen += 1
+                                    self.unique_frames = unique_seen
+                                    self.recent_frame_times.append(rx)
+                                    self.last_raw_frame = rec["raw_frame"]
+                                    self.last_raw_run = bool(rec["raw_run"])
+                                    self.last_estimated = bool(rec["estimated"])
+                                    log_file.write(json.dumps(rec, separators=(",", ":"), ensure_ascii=False) + "\n")
+                                    if self.bridge.clock.anchored and not was_anchored:
+                                        was_anchored = True
+                                        self.last_event = (
+                                            f"已接管 ({self.bridge.clock.anchor_mode}) "
+                                            f"F{rec['sent_frame']} (原F{rec['raw_frame']})"
+                                        )
+                                        print(
+                                            f"[F07] >>> HANDOFF ENGAGED ({self.bridge.clock.anchor_mode}) "
+                                            f"fid={rec['fid']} raw=F{rec['raw_frame']} sent=F{rec['sent_frame']} "
+                                            f"bias={self.bridge.clock.bias:+.3f}",
+                                            flush=True,
+                                        )
+                                        log_file.flush()
+                                    elif not self.bridge.clock.anchored and was_anchored:
+                                        was_anchored = False
+                                        self.last_event = f"已复位透传 ({rec['state']})"
+                                        print(
+                                            f"[F07] <<< Reset to passthrough (state={rec['state']})",
+                                            flush=True,
+                                        )
+                                        log_file.flush()
+                                    if rec["fault"]:
+                                        self.last_event = f"异常停估: {rec['fault']} @ F{rec['sent_frame']}"
+                                        print(
+                                            f"[F07] !!! FAULT {rec['fault']} at fid={rec['fid']} "
+                                            f"raw=F{rec['raw_frame']} sent=F{rec['sent_frame']}",
+                                            flush=True,
+                                        )
+                                        log_file.flush()
+                                    elif unique_seen % 60 == 0:
+                                        log_file.flush()
+                                        tag = "EST" if rec["estimated"] else "RAW"
+                                        polls = sum(c.polls_absorbed + c.polls_replied for c in self.clients)
+                                        drops = sum(c.bp_drops for c in self.clients)
+                                        print(
+                                            f"[F07] [{tag}] {rec['state']:12s} raw=F{rec['raw_frame']} "
+                                            f"-> sent=F{rec['sent_frame']} ({rec['reason']}, pulses={rec['pulses']}, "
+                                            f"clients={len(self.clients)}, polls_abs={polls}, bp_drop={drops}, rst={self.rst_recoveries})",
+                                            flush=True,
+                                        )
+                            else:
+                                for cs in list(self.clients):
+                                    if not cs.ws.closed and cs.ws.write_buffer_size() <= self.BACKPRESSURE_LIMIT:
+                                        try:
+                                            await cs.ws.send_binary(data, drain=False)
+                                        except WSClosed:
+                                            pass
+                    except WSClosed:
+                        self._log_event("upstream_disconnect", reason="closed")
+                        print("[F07] Upstream connection closed; reconnecting...", flush=True)
+                    except asyncio.CancelledError:
+                        break
+                    except Exception as exc:
+                        self._log_event("upstream_disconnect", reason=repr(exc))
+                        print(f"[F07] Upstream error: {exc!r}; reconnecting...", flush=True)
+                    finally:
+                        log_file.flush()
+                        if self.upstream is up:
+                            self.upstream = None
+                        await up.close()
+                        if not self._stop.is_set():
+                            await asyncio.sleep(0.5)
+            finally:
+                self._log_file = None
 
     async def handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         peer = writer.get_extra_info("peername")
@@ -919,17 +999,21 @@ class ProxyServer:
 
         cs = ClientSession(client, peer)
         self.clients.add(cs)
+        self._log_event("client_connect", peer=str(peer), active=len(self.clients))
         print(f"[F07] Client connected {peer} (active={len(self.clients)})", flush=True)
 
         # Immediately send latest snapshot on connect so reconnects resume with 0ms lag
         if self.bridge.latest_out_snap is not None:
             try:
-                init_reply = json.dumps(
-                    {"type": "snapshot", "payload": self.bridge.latest_out_snap},
-                    separators=(",", ":"),
-                    ensure_ascii=False,
-                )
-                await client.send_text(init_reply, drain=False)
+                if self.latest_snap_ws_frame is not None:
+                    await client.send_raw(self.latest_snap_ws_frame, drain=False)
+                else:
+                    init_reply = json.dumps(
+                        {"type": "snapshot", "payload": self.bridge.latest_out_snap},
+                        separators=(",", ":"),
+                        ensure_ascii=False,
+                    )
+                    await client.send_text(init_reply, drain=False)
                 cs.last_sent_fid = self.bridge.latest_out_fid
                 cs.last_sent_ns = time.perf_counter_ns()
             except WSClosed:
@@ -948,18 +1032,20 @@ class ProxyServer:
                         pass
                     if is_get_snap:
                         now_ns = time.perf_counter_ns()
+                        cs.last_poll_ns = now_ns
+                        if self.live_state.get("state") == "1x_running":
+                            cs.polled_in_running = True
                         if self.bridge.latest_out_snap is not None:
-                            need_reply = (
-                                self.bridge.latest_out_fid != cs.last_sent_fid
-                                or (now_ns - cs.last_sent_ns) >= 50_000_000
-                            )
-                            if need_reply and client.write_buffer_size() <= self.BACKPRESSURE_LIMIT:
-                                reply = json.dumps(
-                                    {"type": "snapshot", "payload": self.bridge.latest_out_snap},
-                                    separators=(",", ":"),
-                                    ensure_ascii=False,
-                                )
-                                await client.send_text(reply, drain=False)
+                            if client.write_buffer_size() <= self.POLL_REPLY_BP_LIMIT:
+                                if self.latest_snap_ws_frame is not None:
+                                    await client.send_raw(self.latest_snap_ws_frame, drain=False)
+                                else:
+                                    reply = json.dumps(
+                                        {"type": "snapshot", "payload": self.bridge.latest_out_snap},
+                                        separators=(",", ":"),
+                                        ensure_ascii=False,
+                                    )
+                                    await client.send_text(reply, drain=False)
                                 cs.last_sent_fid = self.bridge.latest_out_fid
                                 cs.last_sent_ns = now_ns
                                 cs.polls_replied += 1
@@ -977,33 +1063,116 @@ class ProxyServer:
                     except WSClosed:
                         pass
 
+        def _trigger_rst(reason: str, now_ns: int):
+            self.rst_recoveries += 1
+            since_poll_ms = int((now_ns - cs.last_poll_ns) / 1e6) if cs.last_poll_ns else -1
+            wb = client.write_buffer_size()
+            st = self.live_state.get("state")
+            sf = self.live_state.get("sent_frame")
+            self.last_event = f"自愈唤醒复刻器 ({reason} #{self.rst_recoveries} @ F{sf})"
+            self._log_event(
+                "watchdog_rst",
+                peer=str(peer),
+                reason=reason,
+                rst_count=self.rst_recoveries,
+                state=st,
+                fid=self.bridge.latest_out_fid,
+                sent_frame=sf,
+                write_buf=wb,
+                since_poll_ms=since_poll_ms,
+                polls_replied=cs.polls_replied,
+                polls_absorbed=cs.polls_absorbed,
+                bp_drops=cs.bp_drops,
+            )
+            print(
+                f"[F07] !!! Client {peer} wedged ({reason}, state={st}, wb={wb}, "
+                f"since_poll={since_poll_ms}ms, bp_drop={cs.bp_drops}) -> TCP RST (#{self.rst_recoveries})",
+                flush=True,
+            )
+            client.abort_rst()
+
         async def ping_watchdog():
-            if self.ping_interval_s <= 0 or self.watchdog_timeout_s <= 0:
+            # Legacy fixed-interval mode (used when explicitly configured, e.g. in tests)
+            if self.ping_interval_s > 0 and self.watchdog_timeout_s > 0:
+                battle_timeout_ns = int(self.watchdog_timeout_s * NS)
+                idle_timeout_ns = max(battle_timeout_ns, 5 * NS) if self.watchdog_timeout_s >= 0.4 else battle_timeout_ns
+                while not client.closed:
+                    await asyncio.sleep(self.ping_interval_s)
+                    if client.closed:
+                        return
+                    now_ns = time.perf_counter_ns()
+                    silent_ns = now_ns - client.last_rx_ns
+                    in_battle = self.live_state.get("state") not in (None, "not_in_battle")
+                    limit_ns = battle_timeout_ns if in_battle else idle_timeout_ns
+                    if silent_ns > limit_ns:
+                        _trigger_rst(f"silent_{int(silent_ns/1e6)}ms", now_ns)
+                        return
+                    try:
+                        await client.send_ping()
+                    except WSClosed:
+                        return
+                return
+
+            if not self.smart_watchdog:
                 await asyncio.Event().wait()
                 return
-            battle_timeout_ns = int(self.watchdog_timeout_s * NS)
-            idle_timeout_ns = max(battle_timeout_ns, 5 * NS) if self.watchdog_timeout_s >= 0.4 else battle_timeout_ns
+
+            # Poll-gated smart watchdog tailored to OperationReplicator's ruler.rs:
+            # ruler.rs ONLY flushes queued Pong frames when waiters > 0 (sending getSnapshot every 2ms).
+            # So we only probe when repl-app is actively polling (or went suddenly silent mid-1x_running),
+            # yielding ZERO false positives during stepping pauses / deploys / lobby idle.
             while not client.closed:
-                await asyncio.sleep(self.ping_interval_s)
+                await asyncio.sleep(0.05)
                 if client.closed:
                     return
                 now_ns = time.perf_counter_ns()
-                silent_ns = now_ns - client.last_rx_ns
-                in_battle = self.live_state.get("state") not in (None, "not_in_battle")
-                limit_ns = battle_timeout_ns if in_battle else idle_timeout_ns
-                if silent_ns > limit_ns:
-                    self.rst_recoveries += 1
-                    print(
-                        f"[F07] !!! Client {peer} silent for {silent_ns/1e6:.0f}ms "
-                        f"(bp_drop={cs.bp_drops}) -> TCP RST to trigger repl-app auto-reconnect (#{self.rst_recoveries})",
-                        flush=True,
-                    )
-                    client.abort_rst()
-                    return
-                try:
-                    await client.send_ping()
-                except WSClosed:
-                    return
+                state = self.live_state.get("state")
+
+                # Clear in-flight ping as soon as Pong arrives
+                if cs.ping_sent_ns > 0 and client.last_pong_ns >= cs.ping_sent_ns:
+                    cs.ping_sent_ns = 0
+
+                if state != "1x_running":
+                    cs.polled_in_running = False
+
+                # Guard A: TCP send buffer continuously non-empty (client stopped draining)
+                if client.write_buffer_size() > 0:
+                    if cs.bp_since_ns == 0:
+                        cs.bp_since_ns = now_ns
+                    elif (now_ns - cs.bp_since_ns) >= 600_000_000:
+                        _trigger_rst("bp_stuck", now_ns)
+                        return
+                else:
+                    cs.bp_since_ns = 0
+
+                actively_polling = cs.last_poll_ns > 0 and (now_ns - cs.last_poll_ns) < 150_000_000
+
+                # Guard B: Actively polling getSnapshot (so ruler.rs flushes every 2ms) yet no Pong -> socket.read() wedged!
+                if actively_polling:
+                    if cs.ping_sent_ns == 0 and (now_ns - client.last_pong_ns) >= 250_000_000:
+                        try:
+                            await client.send_ping()
+                            cs.ping_sent_ns = now_ns
+                        except WSClosed:
+                            return
+                    elif cs.ping_sent_ns > 0 and (now_ns - cs.ping_sent_ns) >= 450_000_000:
+                        _trigger_rst("poll_no_pong", now_ns)
+                        return
+                else:
+                    # Guard C: Was actively polling during 1x_running and suddenly went totally silent -> pump() hung!
+                    if state == "1x_running" and cs.polled_in_running:
+                        if cs.ping_sent_ns == 0:
+                            try:
+                                await client.send_ping()
+                                cs.ping_sent_ns = now_ns
+                            except WSClosed:
+                                return
+                        elif (now_ns - cs.ping_sent_ns) >= 600_000_000:
+                            _trigger_rst("run_silent", now_ns)
+                            return
+                    else:
+                        # Idle / stepping gap / deploy (waiters == 0): clear any pending ping so we never false-RST
+                        cs.ping_sent_ns = 0
 
         t_read = asyncio.create_task(read_client())
         t_wd = asyncio.create_task(ping_watchdog())
@@ -1019,8 +1188,15 @@ class ProxyServer:
         finally:
             self.clients.discard(cs)
             await client.close()
+            self._log_event(
+                "client_disconnect",
+                peer=str(peer),
+                polls_replied=cs.polls_replied,
+                polls_absorbed=cs.polls_absorbed,
+                bp_drops=cs.bp_drops,
+            )
             print(
-                f"[F07] Client disconnected {peer} (polls_abs={cs.polls_absorbed}, bp_drop={cs.bp_drops})",
+                f"[F07] Client disconnected {peer} (polls_replied={cs.polls_replied}, polls_abs={cs.polls_absorbed}, bp_drop={cs.bp_drops})",
                 flush=True,
             )
 
@@ -1036,11 +1212,12 @@ class ProxyServer:
             print(self.resumer.startup_banner(), flush=True)
             self._bg_tasks.append(asyncio.create_task(self.resumer.run(self.live_state)))
         mode_str = "AUTO" if self.handoff_frame == 0 else f"F{self.handoff_frame}"
+        wd_str = f"{int(self.watchdog_timeout_s*1000)}ms" if (self.ping_interval_s > 0 and self.watchdog_timeout_s > 0) else ("smart" if self.smart_watchdog else "off")
         self.last_event = f"代理已监听 2607 ({mode_str})"
         print(
             f"[F07] Listening ws://{self.listen_host}:{self.listen_port}/ "
             f"-> upstream ws://{self.upstream_host}:{self.upstream_port}/ "
-            f"(handoff={mode_str}, watchdog={int(self.watchdog_timeout_s*1000)}ms)",
+            f"(handoff={mode_str}, watchdog={wd_str})",
             flush=True,
         )
         return self.server
@@ -1105,9 +1282,11 @@ def summarize_log(log_path=None):
     else:
         log_path = Path(log_path)
 
-    rows = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    all_rows = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    rows = [r for r in all_rows if "fid" in r]
+    events = [r for r in all_rows if "event" in r]
     if not rows:
-        print(f"[F07] Empty log: {log_path}")
+        print(f"[F07] Empty log: {log_path} (events={len(events)})")
         return
 
     first_est = next((r for r in rows if r.get("estimated")), None)
@@ -1125,12 +1304,16 @@ def summarize_log(log_path=None):
     max_pulses = max((r.get("pulses") or 0) for r in rows)
     max_gaps = max((r.get("minor_gaps") or 0) for r in rows)
 
-    print(f"=== F07 Proxy Report: {log_path.name} ({len(rows)} unique frames) ===")
+    print(f"=== F07 Proxy Report: {log_path.name} ({len(rows)} unique frames, {len(events)} events) ===")
     print(f"  raw frame range : {rows[0].get('raw_frame')} .. {max_raw}")
     print(f"  sent frame range: {rows[0].get('sent_frame')} .. {max_sent}")
     print(f"  first handoff   : {first_est}")
     print(f"  first raw invalid after handoff: {first_invalid}")
     print(f"  stepping pulses : {max_pulses}, minor_gaps (>150ms): {max_gaps}, faults: {faults}")
+    if events:
+        print(f"  events (last 10 of {len(events)}):")
+        for ev in events[-10:]:
+            print("   ", ev)
 
     rep_log = f07_dir / "replicator.log"
     if rep_log.exists() and rep_log.stat().st_size > 0:

@@ -104,6 +104,28 @@ class TestF07V2Universal(unittest.TestCase):
         self.assertTrue(est)
         self.assertGreater(out["totalElapsedFrames"], frame_before_deploy + 10)
 
+    def test_ruler_restart_keeps_outbound_frame_id_monotonic(self):
+        bridge = f07.Bridge(handoff_frame=0)
+        dt = 18_000_000
+        t = 20_000_000_000
+        # Session 1 reaches raw fid 55005
+        for fid in range(55000, 55006):
+            t += dt
+            out_txt, rec = bridge.process_message(json.dumps(make_snap(fid, t, 100, "1x_running", True)), t)
+            obj = json.loads(out_txt)
+            self.assertEqual(obj["frameId"], fid)
+
+        # Ruler restarts -> raw fid resets to 1, 2, 3!
+        prev_out_fid = 55005
+        for raw_fid in (1, 2, 3):
+            t += dt
+            out_txt, rec = bridge.process_message(json.dumps(make_snap(raw_fid, t, 0, "not_in_battle", False)), t)
+            obj = json.loads(out_txt)
+            self.assertGreater(obj["frameId"], prev_out_fid, "Outbound frameId must stay strictly monotonic after ruler restart")
+            prev_out_fid = obj["frameId"]
+            self.assertEqual(rec["raw_fid"], raw_fid)
+            self.assertEqual(rec["fid"], prev_out_fid)
+
 
 class TestF07SupervisorAndHud(unittest.TestCase):
     def test_parse_tasklist_and_netstat_and_zombies(self):
@@ -143,6 +165,133 @@ class TestF07SupervisorAndHud(unittest.TestCase):
         self.assertFalse(snap["upstream_connected"])
         self.assertEqual(snap["client_count"], 0)
         self.assertEqual(snap["rst_recoveries"], 0)
+
+    def test_win32_liveness_and_handle_free_spawn(self):
+        import os
+        import time
+        self.assertTrue(f07_supervisor.is_process_alive(os.getpid()))
+        self.assertFalse(f07_supervisor.is_process_alive(99999999))
+        self.assertTrue(
+            f07_supervisor.ToolSupervisor._is_already_dead_msg(
+                "ERROR: The process with PID 31716 could not be terminated.\nReason: There is no running instance of the task."
+            )
+        )
+        if os.name == "nt":
+            procs = f07_supervisor.list_live_processes_win32()
+            self.assertIsInstance(procs, dict)
+            all_pids = {p for pids in procs.values() for p in pids}
+            self.assertIn(os.getpid(), all_pids)
+            # Spawn a short-lived python child with zero leaked handle; after exit it must not remain alive
+            CREATE_NO_WINDOW = 0x08000000
+            child_pid = f07_supervisor.ToolSupervisor._spawn(
+                sys.executable,
+                args=["-c", "import time; time.sleep(0.15)"],
+                creation_flags=CREATE_NO_WINDOW,
+            )
+            self.assertGreater(child_pid, 0)
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and f07_supervisor.is_process_alive(child_pid):
+                time.sleep(0.05)
+            self.assertFalse(f07_supervisor.is_process_alive(child_pid))
+            ok, reason = f07_supervisor.ToolSupervisor._kill_pid(child_pid)
+            self.assertTrue(ok)
+            self.assertEqual(reason, "already_exited")
+
+    def test_smart_watchdog_no_false_rst_on_stepping_and_catches_poll_wedge(self):
+        import asyncio
+        import tempfile
+
+        async def run_wd():
+            state_box = {"state": "1x_paused", "fid": 100, "frame": 84}
+
+            async def mock_up(reader, writer):
+                ws = await f07.ws_accept(reader, writer)
+                try:
+                    while True:
+                        state_box["fid"] += 1
+                        s = make_snap(
+                            state_box["fid"],
+                            f07.time.perf_counter_ns(),
+                            state_box["frame"],
+                            state_box["state"],
+                            True,
+                        )
+                        await ws.send_text(json.dumps(s))
+                        await asyncio.sleep(0.02)
+                except (f07.WSClosed, asyncio.CancelledError, ConnectionError):
+                    pass
+                finally:
+                    await ws.close()
+
+            up_srv = await asyncio.start_server(mock_up, "127.0.0.1", 0)
+            up_port = up_srv.sockets[0].getsockname()[1]
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                proxy = f07.ProxyServer(
+                    listen_host="127.0.0.1",
+                    listen_port=0,
+                    upstream_host="127.0.0.1",
+                    upstream_port=up_port,
+                    handoff_frame=0,
+                    log_dir=tmpdir,
+                    smart_watchdog=True,
+                )
+                await proxy.start()
+                px_port = proxy.server.sockets[0].getsockname()[1]
+                await asyncio.sleep(0.06)
+
+                # 1. Idle stepping client (1x_paused, waiters==0, never sends Pong) -> MUST NOT RST!
+                r1, w1 = await asyncio.open_connection("127.0.0.1", px_port)
+                w1.write(
+                    b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n"
+                    b"Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                    b"Sec-WebSocket-Version: 13\r\n\r\n"
+                )
+                await w1.drain()
+                await r1.readuntil(b"\r\n\r\n")
+                # Drain incoming frames without sending Pong or getSnapshot for 0.7s
+                t_end = f07.time.monotonic() + 0.7
+                while f07.time.monotonic() < t_end:
+                    try:
+                        await asyncio.wait_for(r1.read(4096), timeout=0.05)
+                    except asyncio.TimeoutError:
+                        pass
+                self.assertEqual(proxy.rst_recoveries, 0, "Idle/stepping client with waiters==0 must never be falsely RST")
+
+                # 2. Now simulate Winsock read-wedge: switch to 1x_running, send getSnapshot every 25ms, NEVER answer Ping!
+                state_box["state"] = "1x_running"
+                poll_raw = f07.encode_ws_frame(0x1, b'{"type":"getSnapshot"}', mask_client=True)
+                rst_seen = False
+                t_end2 = f07.time.monotonic() + 1.4
+                while f07.time.monotonic() < t_end2:
+                    try:
+                        w1.write(poll_raw)
+                        await w1.drain()
+                        # Drain bytes so TCP buffer doesn't hit Guard A; we specifically test Guard B (poll_no_pong)
+                        try:
+                            data = await asyncio.wait_for(r1.read(8192), timeout=0.025)
+                            if not data:
+                                rst_seen = True
+                                break
+                        except asyncio.TimeoutError:
+                            pass
+                    except (ConnectionError, OSError):
+                        rst_seen = True
+                        break
+                    if proxy.rst_recoveries >= 1:
+                        rst_seen = True
+                        break
+                w1.close()
+                await proxy.stop()
+                up_srv.close()
+                await up_srv.wait_closed()
+
+                self.assertTrue(rst_seen and proxy.rst_recoveries >= 1, "Smart watchdog must RST client polling without Pong")
+                log_file = next(Path(tmpdir).glob("proxy-*.jsonl"))
+                events = [json.loads(l) for l in log_file.read_text(encoding="utf-8").splitlines() if '"event"' in l]
+                self.assertTrue(any(e.get("event") == "watchdog_rst" and e.get("reason") == "poll_no_pong" for e in events))
+
+        asyncio.run(run_wd())
 
 
 if __name__ == "__main__":
