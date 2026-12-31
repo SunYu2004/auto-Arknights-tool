@@ -244,6 +244,7 @@ class TestF07Clock(unittest.TestCase):
 
             latest = {"snap": snaps[0]}
             upstream_queries = {"count": 0}
+            client_ready = asyncio.Event()
 
             async def mock_ruler_handler(reader, writer):
                 ws = await f07.ws_accept(reader, writer)
@@ -258,11 +259,12 @@ class TestF07Clock(unittest.TestCase):
                         pass
                 resp_task = asyncio.create_task(responder())
                 try:
+                    await asyncio.wait_for(client_ready.wait(), timeout=5.0)
                     for s in snaps:
                         latest["snap"] = s
                         await ws.send_text(json.dumps(s))
                         await asyncio.sleep(0)
-                    await asyncio.sleep(0.2)
+                    await asyncio.sleep(0.25)
                 finally:
                     resp_task.cancel()
                     await ws.close()
@@ -279,14 +281,18 @@ class TestF07Clock(unittest.TestCase):
                     handoff_frame=3900,
                     log_dir=tmpdir,
                     check_divergence=False,  # fast synthetic replay runs faster than real time
+                    ping_interval_s=0,       # disable watchdog during burst synthetic test
+                    watchdog_timeout_s=0,
                 )
                 await proxy.start()
                 px_port = proxy.server.sockets[0].getsockname()[1]
+                loop = asyncio.get_running_loop()
 
                 # Connect with real websocket-client (same RFC6455 client pattern as repl-app)
                 def client_thread():
                     import time as _t
                     c = websocket.create_connection(f"ws://127.0.0.1:{px_port}/", timeout=5)
+                    loop.call_soon_threadsafe(client_ready.set)
                     got_4923 = False
                     got_wrapped = False
                     max_f = 0
@@ -314,6 +320,8 @@ class TestF07Clock(unittest.TestCase):
                                 sent_idle_poll = True
                                 _t.sleep(0.07)
                                 c.send('{"type":"getSnapshot"}')
+                            elif sent_idle_poll and got_wrapped:
+                                break
                     except (websocket.WebSocketConnectionClosedException, ConnectionError):
                         pass
                     finally:
@@ -321,8 +329,7 @@ class TestF07Clock(unittest.TestCase):
                     return got_4923, got_wrapped, max_f
 
                 got_4923, got_wrapped, max_f = await asyncio.to_thread(client_thread)
-                proxy.server.close()
-                await proxy.server.wait_closed()
+                await proxy.stop()
                 upstream_srv.close()
                 await upstream_srv.wait_closed()
 
@@ -334,6 +341,85 @@ class TestF07Clock(unittest.TestCase):
                 self.assertGreaterEqual(max_f, 4923)
 
         asyncio.run(run_e2e())
+
+    def test_watchdog_rst_and_persistent_bridge_reconnect(self):
+        async def run_wd():
+            dt = 18_000_000
+            t = 10_000_000_000
+            fid = 1000
+            snaps = []
+            for i in range(135):
+                t += dt; fid += 1
+                f_val = 3840 + int((i * dt) * 30 / 1_000_000_000)
+                snaps.append(make_snap(fid, t, f_val, "1x_running", True))
+            # Post-cap invalid frames
+            for _ in range(80):
+                t += dt; fid += 1
+                snaps.append(make_snap(fid, t, 3980, "1x_running", False))
+
+            async def mock_up(reader, writer):
+                ws = await f07.ws_accept(reader, writer)
+                try:
+                    for s in snaps:
+                        await ws.send_text(json.dumps(s))
+                        await asyncio.sleep(0.002)
+                    await asyncio.sleep(1.5)
+                except f07.WSClosed:
+                    pass
+                finally:
+                    await ws.close()
+
+            up_srv = await asyncio.start_server(mock_up, "127.0.0.1", 0)
+            up_port = up_srv.sockets[0].getsockname()[1]
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                proxy = f07.ProxyServer(
+                    listen_host="127.0.0.1",
+                    listen_port=0,
+                    upstream_host="127.0.0.1",
+                    upstream_port=up_port,
+                    handoff_frame=3900,
+                    log_dir=tmpdir,
+                    check_divergence=False,
+                    ping_interval_s=0.05,
+                    watchdog_timeout_s=0.18,
+                )
+                await proxy.start()
+                px_port = proxy.server.sockets[0].getsockname()[1]
+
+                # 1. Open a raw client that stops reading / never answers Ping (simulating Winsock wedge)
+                r1, w1 = await asyncio.open_connection("127.0.0.1", px_port)
+                w1.write(
+                    b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n"
+                    b"Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                    b"Sec-WebSocket-Version: 13\r\n\r\n"
+                )
+                await w1.drain()
+                await r1.readuntil(b"\r\n\r\n")
+
+                # Wait for watchdog to trigger TCP RST and upstream to anchor past F3900
+                await asyncio.sleep(0.55)
+                self.assertGreaterEqual(proxy.rst_recoveries, 1, "Watchdog must RST wedged silent client")
+                self.assertTrue(proxy.bridge.clock.anchored, "Persistent bridge must stay anchored")
+                w1.close()
+
+                # 2. Reconnect a fresh client -> must immediately get post-handoff estimated frame!
+                def reconnect_client():
+                    c = websocket.create_connection(f"ws://127.0.0.1:{px_port}/", timeout=2)
+                    msg = c.recv()
+                    c.close()
+                    obj = json.loads(msg)
+                    return obj.get("payload") if obj.get("type") == "snapshot" else obj
+
+                snap = await asyncio.to_thread(reconnect_client)
+                await proxy.stop()
+                up_srv.close()
+                await up_srv.wait_closed()
+
+                self.assertTrue(snap["isRunning"], "Reconnected client must receive estimated valid frame")
+                self.assertGreater(snap["totalElapsedFrames"], 3910)
+
+        asyncio.run(run_wd())
 
 
 if __name__ == "__main__":

@@ -467,6 +467,8 @@ class AsyncWS:
         self.is_client = is_client
         self._write_lock = asyncio.Lock()
         self.closed = False
+        self.last_rx_ns = time.perf_counter_ns()
+        self.last_pong_ns = self.last_rx_ns
         sock = writer.get_extra_info("socket")
         if sock is not None:
             try:
@@ -514,6 +516,9 @@ class AsyncWS:
     async def send_binary(self, data: bytes, drain: bool = True):
         await self.send_frame(0x2, data, drain=drain)
 
+    async def send_ping(self, payload: bytes = b"f07"):
+        await self.send_frame(0x9, payload, drain=False)
+
     async def recv(self):
         """Return (opcode, bytes) for complete text (1) or binary (2) message, or raise WSClosed."""
         frag_opcode = None
@@ -541,6 +546,9 @@ class AsyncWS:
             if masked:
                 payload = _xor_mask(payload, mask)
 
+            now_ns = time.perf_counter_ns()
+            self.last_rx_ns = now_ns
+
             if opcode == 0x8:  # Close
                 try:
                     await self.send_frame(0x8, payload[:2])
@@ -550,11 +558,12 @@ class AsyncWS:
                 raise WSClosed()
             if opcode == 0x9:  # Ping
                 try:
-                    await self.send_frame(0xA, payload)
+                    await self.send_frame(0xA, payload, drain=False)
                 except Exception:
                     pass
                 continue
             if opcode == 0xA:  # Pong
+                self.last_pong_ns = now_ns
                 continue
 
             if opcode != 0x0:
@@ -565,6 +574,26 @@ class AsyncWS:
 
             if fin:
                 return frag_opcode, b"".join(chunks)
+
+    def abort_rst(self):
+        """Force immediate TCP RST (SO_LINGER 1,0) to wake a Winsock-wedged peer."""
+        self.closed = True
+        sock = self.writer.get_extra_info("socket")
+        if sock is not None:
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("HH", 1, 0))
+            except OSError:
+                pass
+        transport = self.writer.transport
+        if transport is not None:
+            try:
+                transport.abort()
+            except Exception:
+                pass
+        try:
+            self.writer.close()
+        except Exception:
+            pass
 
     async def close(self):
         if self.closed:
@@ -628,7 +657,30 @@ async def ws_accept(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) 
     return AsyncWS(reader, writer, is_client=False)
 
 
+class ClientSession:
+    def __init__(self, ws: AsyncWS, peer):
+        self.ws = ws
+        self.peer = peer
+        self.last_sent_fid = None
+        self.last_sent_ns = 0
+        self.polls_absorbed = 0
+        self.polls_replied = 0
+        self.bp_drops = 0
+
+
 class ProxyServer:
+    """Persistent upstream Bridge + fan-out server with client Ping/RST watchdog.
+
+    - Keeps a single persistent upstream connection & ContinuationClock so a client
+      reconnect (even after F3900) NEVER loses the handoff anchor or frame counter.
+    - Locally absorbs repl-app's 2ms getSnapshot polls.
+    - Sends WebSocket Ping every ping_interval_s; if a client goes completely silent
+      for watchdog_timeout_s (e.g. Winsock SO_RCVTIMEO wedge in repl-app), sends TCP
+      RST to trigger repl-app's built-in 800ms auto-reconnect before its 2s timeout.
+    """
+
+    BACKPRESSURE_LIMIT = 16384
+
     def __init__(
         self,
         listen_host="127.0.0.1",
@@ -638,6 +690,10 @@ class ProxyServer:
         handoff_frame=3900,
         log_dir=None,
         check_divergence=True,
+        auto_resume=False,
+        replicator_log=None,
+        ping_interval_s=0.20,
+        watchdog_timeout_s=0.55,
     ):
         self.listen_host = listen_host
         self.listen_port = listen_port
@@ -646,13 +702,134 @@ class ProxyServer:
         self.handoff_frame = handoff_frame
         self.log_dir = Path(log_dir) if log_dir else (ROOT / "F07")
         self.check_divergence = check_divergence
+        self.auto_resume = auto_resume
+        self.replicator_log = Path(replicator_log) if replicator_log else (self.log_dir / "replicator.log")
+        self.ping_interval_s = ping_interval_s
+        self.watchdog_timeout_s = watchdog_timeout_s
         self.log_dir.mkdir(parents=True, exist_ok=True)
+
         self.server = None
+        self.bridge = Bridge(handoff_frame=handoff_frame, check_divergence=check_divergence)
+        self.clients: set[ClientSession] = set()
+        self.upstream: AsyncWS | None = None
+        self.latest_push_text: str | None = None
+        self.live_state = {"state": None, "sent_frame": None, "rx_ns": 0}
+        self._stop = asyncio.Event()
+        self._bg_tasks: list[asyncio.Task] = []
+        self.rst_recoveries = 0
+
+    async def _upstream_loop(self):
+        log_path = self.log_dir / datetime.now().strftime("proxy-%Y%m%d-%H%M%S-%f.jsonl")
+        print(f"[F07] Session log: {log_path.name}", flush=True)
+        unique_seen = 0
+        was_anchored = False
+        warned_down = False
+
+        with log_path.open("w", encoding="utf-8") as log_file:
+            while not self._stop.is_set():
+                try:
+                    up = await ws_connect(self.upstream_host, self.upstream_port, "/", timeout=2.0)
+                    self.upstream = up
+                    if warned_down:
+                        print(f"[F07] Upstream {self.upstream_host}:{self.upstream_port} reconnected.", flush=True)
+                    else:
+                        print(f"[F07] Upstream {self.upstream_host}:{self.upstream_port} connected.", flush=True)
+                    warned_down = False
+                except Exception as exc:
+                    if not warned_down:
+                        print(f"[F07] Waiting for upstream {self.upstream_host}:{self.upstream_port}: {exc}", flush=True)
+                        warned_down = True
+                    try:
+                        await asyncio.wait_for(self._stop.wait(), timeout=1.0)
+                    except asyncio.TimeoutError:
+                        pass
+                    continue
+
+                try:
+                    while not self._stop.is_set():
+                        opcode, data = await up.recv()
+                        if opcode == 0x1:
+                            rx = time.perf_counter_ns()
+                            out_text, rec = self.bridge.process_message(data.decode("utf-8"), rx)
+                            if self.bridge.latest_out_snap is not None:
+                                self.latest_push_text = out_text
+                                self.live_state["state"] = self.bridge.latest_out_snap.get("battleState")
+                                self.live_state["sent_frame"] = self.bridge.latest_out_snap.get("totalElapsedFrames")
+                                self.live_state["rx_ns"] = rx
+                            # Broadcast to all connected clients non-blockingly
+                            for cs in list(self.clients):
+                                if cs.ws.closed:
+                                    continue
+                                if cs.ws.write_buffer_size() <= self.BACKPRESSURE_LIMIT:
+                                    try:
+                                        await cs.ws.send_text(out_text, drain=False)
+                                        if self.bridge.latest_out_fid is not None:
+                                            cs.last_sent_fid = self.bridge.latest_out_fid
+                                            cs.last_sent_ns = rx
+                                    except WSClosed:
+                                        pass
+                                else:
+                                    cs.bp_drops += 1
+                            if rec is not None:
+                                unique_seen += 1
+                                log_file.write(json.dumps(rec, separators=(",", ":"), ensure_ascii=False) + "\n")
+                                if self.bridge.clock.anchored and not was_anchored:
+                                    was_anchored = True
+                                    print(
+                                        f"[F07] >>> HANDOFF ENGAGED ({self.bridge.clock.anchor_mode}) "
+                                        f"fid={rec['fid']} raw=F{rec['raw_frame']} sent=F{rec['sent_frame']} "
+                                        f"bias={self.bridge.clock.bias:+.3f}",
+                                        flush=True,
+                                    )
+                                    log_file.flush()
+                                elif not self.bridge.clock.anchored and was_anchored:
+                                    was_anchored = False
+                                    print(
+                                        f"[F07] <<< Reset to passthrough (state={rec['state']})",
+                                        flush=True,
+                                    )
+                                    log_file.flush()
+                                if rec["fault"]:
+                                    print(
+                                        f"[F07] !!! FAULT {rec['fault']} at fid={rec['fid']} "
+                                        f"raw=F{rec['raw_frame']} sent=F{rec['sent_frame']}",
+                                        flush=True,
+                                    )
+                                    log_file.flush()
+                                elif unique_seen % 60 == 0:
+                                    log_file.flush()
+                                    tag = "EST" if rec["estimated"] else "RAW"
+                                    polls = sum(c.polls_absorbed for c in self.clients)
+                                    drops = sum(c.bp_drops for c in self.clients)
+                                    print(
+                                        f"[F07] [{tag}] {rec['state']:12s} raw=F{rec['raw_frame']} "
+                                        f"-> sent=F{rec['sent_frame']} ({rec['reason']}, pulses={rec['pulses']}, "
+                                        f"clients={len(self.clients)}, polls_abs={polls}, bp_drop={drops}, rst={self.rst_recoveries})",
+                                        flush=True,
+                                    )
+                        else:
+                            for cs in list(self.clients):
+                                if not cs.ws.closed and cs.ws.write_buffer_size() <= self.BACKPRESSURE_LIMIT:
+                                    try:
+                                        await cs.ws.send_binary(data, drain=False)
+                                    except WSClosed:
+                                        pass
+                except WSClosed:
+                    print("[F07] Upstream connection closed; reconnecting...", flush=True)
+                except asyncio.CancelledError:
+                    break
+                except Exception as exc:
+                    print(f"[F07] Upstream error: {exc!r}; reconnecting...", flush=True)
+                finally:
+                    log_file.flush()
+                    if self.upstream is up:
+                        self.upstream = None
+                    await up.close()
+                    if not self._stop.is_set():
+                        await asyncio.sleep(0.5)
 
     async def handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         peer = writer.get_extra_info("peername")
-        client = None
-        upstream = None
         try:
             client = await ws_accept(reader, writer)
         except Exception as exc:
@@ -660,158 +837,153 @@ class ProxyServer:
             writer.close()
             return
 
+        cs = ClientSession(client, peer)
+        self.clients.add(cs)
+        print(f"[F07] Client connected {peer} (active={len(self.clients)})", flush=True)
+
+        # Immediately send latest snapshot on connect so reconnects resume with 0ms lag
+        if self.bridge.latest_out_snap is not None:
+            try:
+                init_reply = json.dumps(
+                    {"type": "snapshot", "payload": self.bridge.latest_out_snap},
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                )
+                await client.send_text(init_reply, drain=False)
+                cs.last_sent_fid = self.bridge.latest_out_fid
+                cs.last_sent_ns = time.perf_counter_ns()
+            except WSClosed:
+                pass
+
+        async def read_client():
+            while True:
+                opcode, data = await client.recv()
+                if opcode == 0x1:
+                    is_get_snap = False
+                    try:
+                        req = json.loads(data.decode("utf-8"))
+                        if isinstance(req, dict) and req.get("type") == "getSnapshot":
+                            is_get_snap = True
+                    except Exception:
+                        pass
+                    if is_get_snap:
+                        now_ns = time.perf_counter_ns()
+                        if self.bridge.latest_out_snap is not None:
+                            need_reply = (
+                                self.bridge.latest_out_fid != cs.last_sent_fid
+                                or (now_ns - cs.last_sent_ns) >= 50_000_000
+                            )
+                            if need_reply and client.write_buffer_size() <= self.BACKPRESSURE_LIMIT:
+                                reply = json.dumps(
+                                    {"type": "snapshot", "payload": self.bridge.latest_out_snap},
+                                    separators=(",", ":"),
+                                    ensure_ascii=False,
+                                )
+                                await client.send_text(reply, drain=False)
+                                cs.last_sent_fid = self.bridge.latest_out_fid
+                                cs.last_sent_ns = now_ns
+                                cs.polls_replied += 1
+                            else:
+                                cs.polls_absorbed += 1
+                        elif self.upstream is not None and not self.upstream.closed:
+                            try:
+                                await self.upstream.send_frame(opcode, data)
+                            except WSClosed:
+                                pass
+                        continue
+                if self.upstream is not None and not self.upstream.closed:
+                    try:
+                        await self.upstream.send_frame(opcode, data)
+                    except WSClosed:
+                        pass
+
+        async def ping_watchdog():
+            if self.ping_interval_s <= 0 or self.watchdog_timeout_s <= 0:
+                await asyncio.Event().wait()
+                return
+            battle_timeout_ns = int(self.watchdog_timeout_s * NS)
+            idle_timeout_ns = max(battle_timeout_ns, 5 * NS) if self.watchdog_timeout_s >= 0.4 else battle_timeout_ns
+            while not client.closed:
+                await asyncio.sleep(self.ping_interval_s)
+                if client.closed:
+                    return
+                now_ns = time.perf_counter_ns()
+                silent_ns = now_ns - client.last_rx_ns
+                in_battle = self.live_state.get("state") not in (None, "not_in_battle")
+                limit_ns = battle_timeout_ns if in_battle else idle_timeout_ns
+                if silent_ns > limit_ns:
+                    self.rst_recoveries += 1
+                    print(
+                        f"[F07] !!! Client {peer} silent for {silent_ns/1e6:.0f}ms "
+                        f"(bp_drop={cs.bp_drops}) -> TCP RST to trigger repl-app auto-reconnect (#{self.rst_recoveries})",
+                        flush=True,
+                    )
+                    client.abort_rst()
+                    return
+                try:
+                    await client.send_ping()
+                except WSClosed:
+                    return
+
+        t_read = asyncio.create_task(read_client())
+        t_wd = asyncio.create_task(ping_watchdog())
         try:
-            upstream = await ws_connect(self.upstream_host, self.upstream_port, "/", timeout=2.0)
-        except Exception as exc:
+            done, pending = await asyncio.wait({t_read, t_wd}, return_when=asyncio.FIRST_COMPLETED)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            for task in done:
+                exc = task.exception()
+                if exc is not None and not isinstance(exc, WSClosed):
+                    print(f"[F07] Client error ({peer}): {exc!r}", flush=True)
+        finally:
+            self.clients.discard(cs)
+            await client.close()
             print(
-                f"[F07] Upstream {self.upstream_host}:{self.upstream_port} unavailable: {exc}",
+                f"[F07] Client disconnected {peer} (polls_abs={cs.polls_absorbed}, bp_drop={cs.bp_drops})",
                 flush=True,
             )
-            await client.close()
-            return
-
-        bridge = Bridge(
-            handoff_frame=self.handoff_frame, check_divergence=self.check_divergence
-        )
-        log_path = self.log_dir / datetime.now().strftime("proxy-%Y%m%d-%H%M%S-%f.jsonl")
-        print(f"[F07] Client connected {peer} -> log: {log_path.name}", flush=True)
-
-        unique_seen = 0
-        was_anchored = False
-        last_sent_fid = None
-        last_sent_ns = 0
-        polls_absorbed = 0
-        polls_replied = 0
-        drops_backpressure = 0
-        BACKPRESSURE_LIMIT = 16384
-
-        with log_path.open("w", encoding="utf-8") as log_file:
-
-            async def upstream_to_client():
-                nonlocal unique_seen, was_anchored, last_sent_fid, last_sent_ns, drops_backpressure
-                while True:
-                    opcode, data = await upstream.recv()
-                    if opcode == 0x1:
-                        rx = time.perf_counter_ns()
-                        out_text, rec = bridge.process_message(data.decode("utf-8"), rx)
-                        # Non-blocking backpressure guard: never let slow client wedge upstream reader
-                        if client.write_buffer_size() <= BACKPRESSURE_LIMIT:
-                            await client.send_text(out_text, drain=False)
-                            if bridge.latest_out_fid is not None:
-                                last_sent_fid = bridge.latest_out_fid
-                                last_sent_ns = rx
-                        else:
-                            drops_backpressure += 1
-                        if rec is not None:
-                            unique_seen += 1
-                            log_file.write(json.dumps(rec, separators=(",", ":"), ensure_ascii=False) + "\n")
-                            if bridge.clock.anchored and not was_anchored:
-                                was_anchored = True
-                                print(
-                                    f"[F07] >>> HANDOFF ENGAGED ({bridge.clock.anchor_mode}) "
-                                    f"fid={rec['fid']} raw=F{rec['raw_frame']} sent=F{rec['sent_frame']} "
-                                    f"bias={bridge.clock.bias:+.3f}",
-                                    flush=True,
-                                )
-                                log_file.flush()
-                            elif not bridge.clock.anchored and was_anchored:
-                                was_anchored = False
-                                print(
-                                    f"[F07] <<< Reset to passthrough (state={rec['state']})",
-                                    flush=True,
-                                )
-                                log_file.flush()
-                            if rec["fault"]:
-                                print(
-                                    f"[F07] !!! FAULT {rec['fault']} at fid={rec['fid']} "
-                                    f"raw=F{rec['raw_frame']} sent=F{rec['sent_frame']}",
-                                    flush=True,
-                                )
-                                log_file.flush()
-                            elif unique_seen % 60 == 0:
-                                log_file.flush()
-                                tag = "EST" if rec["estimated"] else "RAW"
-                                print(
-                                    f"[F07] [{tag}] {rec['state']:12s} raw=F{rec['raw_frame']} "
-                                    f"-> sent=F{rec['sent_frame']} ({rec['reason']}, pulses={rec['pulses']}, "
-                                    f"polls_abs={polls_absorbed}, bp_drop={drops_backpressure})",
-                                    flush=True,
-                                )
-                    else:
-                        await client.send_binary(data, drain=False)
-
-            async def client_to_upstream():
-                nonlocal last_sent_fid, last_sent_ns, polls_absorbed, polls_replied
-                while True:
-                    opcode, data = await client.recv()
-                    # Absorb repl-app's 2ms getSnapshot polling locally to prevent
-                    # upstream flooding and TCP full-duplex backpressure deadlocks.
-                    if opcode == 0x1:
-                        is_get_snap = False
-                        try:
-                            req = json.loads(data.decode("utf-8"))
-                            if isinstance(req, dict) and req.get("type") == "getSnapshot":
-                                is_get_snap = True
-                        except Exception:
-                            pass
-                        if is_get_snap:
-                            now_ns = time.perf_counter_ns()
-                            if bridge.latest_out_snap is not None:
-                                need_reply = (
-                                    bridge.latest_out_fid != last_sent_fid
-                                    or (now_ns - last_sent_ns) >= 50_000_000
-                                )
-                                if need_reply and client.write_buffer_size() <= BACKPRESSURE_LIMIT:
-                                    reply = json.dumps(
-                                        {"type": "snapshot", "payload": bridge.latest_out_snap},
-                                        separators=(",", ":"),
-                                        ensure_ascii=False,
-                                    )
-                                    await client.send_text(reply, drain=False)
-                                    last_sent_fid = bridge.latest_out_fid
-                                    last_sent_ns = now_ns
-                                    polls_replied += 1
-                                else:
-                                    polls_absorbed += 1
-                            else:
-                                # No cached snapshot yet -> let first getSnapshot reach upstream
-                                await upstream.send_frame(opcode, data)
-                            continue
-                    await upstream.send_frame(opcode, data)
-
-            t1 = asyncio.create_task(upstream_to_client())
-            t2 = asyncio.create_task(client_to_upstream())
-            try:
-                done, pending = await asyncio.wait({t1, t2}, return_when=asyncio.FIRST_COMPLETED)
-                for task in pending:
-                    task.cancel()
-                await asyncio.gather(*pending, return_exceptions=True)
-                for task in done:
-                    exc = task.exception()
-                    if exc is not None and not isinstance(exc, WSClosed):
-                        print(f"[F07] Session error: {exc!r}", flush=True)
-            finally:
-                log_file.flush()
-                await client.close()
-                await upstream.close()
-                print(f"[F07] Client disconnected {peer} (unique frames={unique_seen})", flush=True)
 
     async def start(self):
+        self._stop.clear()
         self.server = await asyncio.start_server(
             self.handle_client, self.listen_host, self.listen_port
         )
+        self._bg_tasks.append(asyncio.create_task(self._upstream_loop()))
+        if self.auto_resume:
+            from f07_resume import AutoResumer
+            resumer = AutoResumer(self.replicator_log)
+            print(resumer.startup_banner(), flush=True)
+            self._bg_tasks.append(asyncio.create_task(resumer.run(self.live_state)))
         print(
             f"[F07] Listening ws://{self.listen_host}:{self.listen_port}/ "
             f"-> upstream ws://{self.upstream_host}:{self.upstream_port}/ "
-            f"(handoff=F{self.handoff_frame})",
+            f"(handoff=F{self.handoff_frame}, watchdog={int(self.watchdog_timeout_s*1000)}ms)",
             flush=True,
         )
         return self.server
 
+    async def stop(self):
+        self._stop.set()
+        for cs in list(self.clients):
+            await cs.ws.close()
+        if self.upstream is not None:
+            await self.upstream.close()
+        for t in self._bg_tasks:
+            t.cancel()
+        await asyncio.gather(*self._bg_tasks, return_exceptions=True)
+        self._bg_tasks.clear()
+        if self.server is not None:
+            self.server.close()
+            await self.server.wait_closed()
+
     async def serve_forever(self):
         await self.start()
-        async with self.server:
-            await self.server.serve_forever()
+        try:
+            async with self.server:
+                await self.server.serve_forever()
+        finally:
+            await self.stop()
 
 
 def replay_check(archive_path=ARCHIVE, handoff_frame=3900):
@@ -888,6 +1060,8 @@ def main():
     ap.add_argument("--listen-port", type=int, default=2607)
     ap.add_argument("--upstream-port", type=int, default=2606)
     ap.add_argument("--handoff-frame", type=int, default=3900)
+    ap.add_argument("--auto-resume", action="store_true", help="Auto-press ReleasePause after replicator confirms final action (requires Admin)")
+    ap.add_argument("--replicator-log", type=Path, default=None, help="Path to F07/replicator.log for --auto-resume")
     ap.add_argument("--test", action="store_true", help="Run offline replay check on 114631")
     ap.add_argument("--report", nargs="?", const="", default=None, help="Summarize latest (or given) F07 proxy log")
     args = ap.parse_args()
@@ -900,6 +1074,8 @@ def main():
             listen_port=args.listen_port,
             upstream_port=args.upstream_port,
             handoff_frame=args.handoff_frame,
+            auto_resume=args.auto_resume,
+            replicator_log=args.replicator_log,
         )
         try:
             asyncio.run(srv.serve_forever())
