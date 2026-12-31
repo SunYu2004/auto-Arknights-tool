@@ -1,0 +1,7 @@
+{
+  "maa_resource_dir": "E:\\MAA-v6.20.1-win-x64\\resource",
+  "initial_gap_ms": 16,
+  "disclaimer_accepted": true,
+  "ruler_ws_url": "ws://127.0.0.1:2607/",
+  "ui_scaler_override": null
+}

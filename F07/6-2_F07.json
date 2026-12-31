@@ -1,0 +1,86 @@
+{
+  "stage_name": "main_06-02",
+  "frame_replicator": {
+    "version": 1,
+    "speed": "1x",
+    "after_last_action": "resume"
+  },
+  "doc": {
+    "title": "6-2 双人 v2 专三 F07 (含第4次技能)",
+    "details": "1倍速，莫菲丝三技能专三（持续35s/消耗37），第2次 F2808、第3次 F4983、第4次 F7158 自动开技能。"
+  },
+  "opers": [
+    {
+      "name": "莫菲丝",
+      "skill": 3
+    },
+    {
+      "name": "塔露拉",
+      "skill": 2
+    }
+  ],
+  "actions": [
+    {
+      "type": "Deploy",
+      "frame": 315,
+      "name": "莫菲丝",
+      "location": [
+        6,
+        2
+      ],
+      "direction": "Right",
+      "doc": "费用足够后留15帧"
+    },
+    {
+      "type": "Skill",
+      "frame": 633,
+      "name": "莫菲丝",
+      "location": [
+        6,
+        2
+      ],
+      "doc": "第1次开启莫菲丝三技能"
+    },
+    {
+      "type": "Deploy",
+      "frame": 1005,
+      "name": "塔露拉",
+      "location": [
+        9,
+        3
+      ],
+      "direction": "Down",
+      "doc": "费用足够后留15帧"
+    },
+    {
+      "type": "Skill",
+      "frame": 2808,
+      "name": "莫菲丝",
+      "location": [
+        6,
+        2
+      ],
+      "doc": "第2次开启莫菲丝三技能（专三持续35s，较专二+30帧）"
+    },
+    {
+      "type": "Skill",
+      "frame": 4983,
+      "name": "莫菲丝",
+      "location": [
+        6,
+        2
+      ],
+      "doc": "第3次开启莫菲丝三技能（专三，较专二累计+60帧）"
+    },
+    {
+      "type": "Skill",
+      "frame": 7158,
+      "name": "莫菲丝",
+      "location": [
+        6,
+        2
+      ],
+      "doc": "第4次开启莫菲丝三技能（专三，4983+2175）"
+    }
+  ]
+}

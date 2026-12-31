@@ -1,0 +1,18 @@
+# Runtime logs, recordings, and screenshots
+experiments/
+examples/
+F07/*.jsonl
+F07/replicator.log
+*.log
+
+# Third-party binaries, vendored deps, and machine-local configs
+vendor/
+F07/repl-app.exe
+F07/bindings.json
+F07/config.json
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
