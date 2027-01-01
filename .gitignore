@@ -9,10 +9,21 @@ F07/replicator.log
 vendor/
 F07/repl-app.exe
 F07/bindings.json
+F07/recognition/
 F07/config.json
+F07/hub_config.json
+F07/preferences.json
+F07/runs/
 
 # Python bytecode
 __pycache__/
 *.py[cod]
 *.pyo
 .pytest_cache/
+.build/
+native/target/
+F07/maa/
+dist/
+build/
+*.spec
+.venv/

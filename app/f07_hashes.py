@@ -1,0 +1,17 @@
+SHA256 = {
+    "tasks/tasks.json": "97575f4f49613ad61ab1fe7dac4b72575aa64aab0998d0f2b1568c897d9714c2",
+    "template/Battle/BattleFlag/BattleOfficiallyBegin.png": "42b14e54b9b7b3bb469fe187bfcee3db56973c1cd5f10235d8a7dc1004eebd96",
+    "template/Battle/BattleFlag/BattleOpersFlag.png": "5b9c7bd5bd33870f9565be37573dd6745a207c3073ac01fec923157f4bf5b8a9",
+    "template/Battle/OperRole/BattleOperRoleCaster.png": "9978f39a2cd3632b3f361777847c4c5780828b1254b2e70da100ca0dfa0b9db1",
+    "template/Battle/OperRole/BattleOperRoleDrone.png": "35e4f4b40cef56674d7cc425342d9296ae21d9fcf2d33ff498cba9c0efaa8d1f",
+    "template/Battle/OperRole/BattleOperRoleMedic.png": "91cd2c7fd741a83802021760943e66041c22947b7071ed4e72fe00c46f34c71b",
+    "template/Battle/OperRole/BattleOperRolePioneer.png": "e97b4422fc0a55ecada12ddab8200fe91a99b598b2e21d82ffc8e41dd3e4f11c",
+    "template/Battle/OperRole/BattleOperRoleSniper.png": "504ef6d4210eb32b3d3d5db511bfb573cc067f5d8a2e40ead2140e23b166e7c4",
+    "template/Battle/OperRole/BattleOperRoleSpecial.png": "2f3081d92fec02239e441e2924c1e6973fabee1e94ca3b3a4dba5e85b3813894",
+    "template/Battle/OperRole/BattleOperRoleSupport.png": "a9db99d2370c36eaea83a9d76bfc83c65532efccd71ef1bfd0ddb14dd3a950c6",
+    "template/Battle/OperRole/BattleOperRoleTank.png": "7d01f62f9999cb92d07114efff5cd75fcae61ab730c2a23e5f53fb656fdf11db",
+    "template/Battle/OperRole/BattleOperRoleWarrior.png": "0cdfda70762c8b7089407ea8a2284f8ce5eccad25cd390830a8fb8080bf3ca47",
+    "PaddleOCR/rec/keys.txt": "0fa289d928d99b82bf8df12baf040d7e59fe4c092ca9faae99ce663b6a8f5661",
+    "PaddleOCR/rec/inference.onnx": "ece6e0173b177a79358b7610524d768711c7c887895f1b2b767e2bed83ec88cf",
+    "maa.zip": "543eb656c7c7a5ec02bef05990fdd145147287f921e340c7e66b83d9e1d52fb4",
+}
