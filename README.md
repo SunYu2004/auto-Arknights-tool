@@ -4,6 +4,8 @@
 
 **[下载 Windows x64 版](https://github.com/SunYu2004/auto-Arknights-tool/releases/latest/download/F07-Windows-x64.zip)** · [版本记录与文件校验](https://github.com/SunYu2004/auto-Arknights-tool/releases)
 
+**给求解关卡的 AI**　请先阅读 [F07 帧操作业 JSON 编写规范](docs/F07-JSON.md)，再按文中的帧号、地图坐标和动作规则生成作业，并用附带的校验脚本检查。
+
 ### 第一次使用
 
 1. 将整个 ZIP 解压到可写的本地目录，保留 `_internal` 和 `F07` 两个文件夹。双击 `F07Hub.exe`，允许管理员权限。无需安装 Python、Rust，也不用启动 AFA、费用尺或复刻器。
